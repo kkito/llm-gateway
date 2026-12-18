@@ -771,4 +771,48 @@ describe('handleStream', () => {
     // 上游的 [DONE] 原样透传，仍是流的最后一条
     expect(allContent.trim().endsWith('data: [DONE]')).toBe(true);
   });
+
+  it('still logs to requestLogger and logger when client cancels stream early', async () => {
+    const c = createMockHonoContext();
+    const logger = createMockLogger();
+    const requestLogger = { log: vi.fn() } as any;
+    const encoder = new TextEncoder();
+    const upstream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"Hi"},"index":0}]}\n\n')
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        try {
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        } catch {
+          // ignore
+        }
+      },
+    });
+    const options: StreamHandlerOptions = {
+      response: new Response(upstream),
+      provider: { customModel: 'gpt-4', realModel: 'gpt-4', apiKey: 'x', baseUrl: 'https://api.openai.com', provider: 'openai' },
+      model: 'gpt-4',
+      actualModel: 'gpt-4',
+      requestId: 'req-cancel',
+      logEntry: { requestId: 'req-cancel', timestamp: new Date().toISOString(), endpoint: '/v1/chat/completions', statusCode: 200, clientIp: '::1' },
+      rateLimiter: createMockRateLimiter(),
+      logger,
+      detailLogger: createMockDetailLogger(),
+      requestLogger,
+      c,
+    };
+
+    const res = handleStream(options);
+    const reader = res.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(requestLogger.log).toHaveBeenCalledTimes(1);
+    expect(requestLogger.log.mock.calls[0][0]).toMatchObject({ requestId: 'req-cancel', clientIp: '::1', isStreaming: true });
+    expect(logger.log).toHaveBeenCalledTimes(1);
+  });
 });

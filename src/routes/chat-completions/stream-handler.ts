@@ -72,6 +72,67 @@ export function handleStream(options: StreamHandlerOptions): Response {
           logEntry.ttftMs = firstEnqueueAt - startTime;
         }
       };
+
+      // 无论流正常结束还是客户端中途断开，都只落库/记录一次最终日志。
+      let finalized = false;
+      const finalize = () => {
+        if (finalized) return;
+        finalized = true;
+
+        if (logEntry.promptTokens === undefined) {
+          const streamUsage = findFinalUsageFromChunks(chunks, 'openai', { requestId, provider: provider.provider });
+          if (streamUsage) {
+            logEntry.promptTokens = streamUsage.promptTokens;
+            logEntry.completionTokens = streamUsage.completionTokens;
+            logEntry.totalTokens = streamUsage.totalTokens;
+            if (streamUsage.cachedTokens) {
+              logEntry.cachedTokens = streamUsage.cachedTokens;
+            }
+          }
+        }
+
+        logEntry.durationMs = Date.now() - startTime;
+        logEntry.tps = calcTps(logEntry.completionTokens, logEntry.durationMs, logEntry.ttftMs);
+        detailLogger.logStreamResponse(requestId, chunks);
+        detailLogger.logConvertedResponse(requestId, buildFullOpenAIResponse(chunks, { requestId, provider: provider.provider }));
+        if (requestLogger) {
+          requestLogger.log({
+            requestId: logEntry.requestId,
+            clientIp: logEntry.clientIp,
+            timestamp: logEntry.timestamp,
+            userName: currentUser?.name ?? undefined,
+            customModel: logEntry.customModel,
+            realModel: logEntry.realModel,
+            provider: logEntry.provider,
+            endpoint: logEntry.endpoint,
+            statusCode: logEntry.statusCode,
+            durationMs: logEntry.durationMs,
+            isStreaming: true,
+            promptTokens: logEntry.promptTokens,
+            completionTokens: logEntry.completionTokens,
+            totalTokens: logEntry.totalTokens,
+            cachedTokens: logEntry.cachedTokens,
+            modelGroup: logEntry.modelGroup,
+            actualModel: logEntry.actualModel,
+            responseMetadata: logEntry.responseMetadata,
+            ttftMs: logEntry.ttftMs ?? null,
+            tps: logEntry.tps ?? null,
+          });
+        }
+        logger.log(logEntry);
+
+        const pricing =
+          provider.inputPricePer1M !== undefined &&
+          provider.outputPricePer1M !== undefined &&
+          provider.cachedPricePer1M !== undefined
+            ? {
+                inputPricePer1M: provider.inputPricePer1M,
+                outputPricePer1M: provider.outputPricePer1M,
+                cachedPricePer1M: provider.cachedPricePer1M,
+              }
+            : undefined;
+        rateLimiter.recordUsage(actualModel || model, logEntry, pricing);
+      };
       try {
         let buffer = '';
         let finalUsage: any = null;
@@ -172,47 +233,7 @@ export function handleStream(options: StreamHandlerOptions): Response {
               controller.enqueue(new TextEncoder().encode(doneLine)); markTtft();
             }
 
-            logEntry.durationMs = Date.now() - startTime;
-            logEntry.tps = calcTps(logEntry.completionTokens, logEntry.durationMs, logEntry.ttftMs);
-            detailLogger.logStreamResponse(requestId, chunks);
-            detailLogger.logConvertedResponse(requestId, buildFullOpenAIResponse(chunks, { requestId, provider: provider.provider }));
-            if (requestLogger) {
-              requestLogger.log({
-                requestId: logEntry.requestId,
-                clientIp: logEntry.clientIp,
-                timestamp: logEntry.timestamp,
-                userName: currentUser?.name ?? undefined,
-                customModel: logEntry.customModel,
-                realModel: logEntry.realModel,
-                provider: logEntry.provider,
-                endpoint: logEntry.endpoint,
-                statusCode: logEntry.statusCode,
-                durationMs: logEntry.durationMs,
-                isStreaming: true,
-                promptTokens: logEntry.promptTokens,
-                completionTokens: logEntry.completionTokens,
-                totalTokens: logEntry.totalTokens,
-                cachedTokens: logEntry.cachedTokens,
-                modelGroup: logEntry.modelGroup,
-                actualModel: logEntry.actualModel,
-                responseMetadata: logEntry.responseMetadata,
-                ttftMs: logEntry.ttftMs ?? null,
-                tps: logEntry.tps ?? null,
-              });
-            }
-            logger.log(logEntry);
-
-            const pricing =
-              provider.inputPricePer1M !== undefined &&
-              provider.outputPricePer1M !== undefined &&
-              provider.cachedPricePer1M !== undefined
-                ? {
-                    inputPricePer1M: provider.inputPricePer1M,
-                    outputPricePer1M: provider.outputPricePer1M,
-                    cachedPricePer1M: provider.cachedPricePer1M,
-                  }
-                : undefined;
-            rateLimiter.recordUsage(actualModel || model, logEntry, pricing);
+            finalize();
             controller.close();
             break;
           }
@@ -240,7 +261,10 @@ export function handleStream(options: StreamHandlerOptions): Response {
                   try {
                     controller.enqueue(new TextEncoder().encode(out)); markTtft();
                   } catch (err) {
-                    if (isSilentError(err)) return;
+                    if (isSilentError(err)) {
+                      finalize();
+                      return;
+                    }
                     throw err;
                   }
                 }
@@ -267,7 +291,10 @@ export function handleStream(options: StreamHandlerOptions): Response {
                 try {
                   controller.enqueue(new TextEncoder().encode(sseLine)); markTtft();
                 } catch (err) {
-                  if (isSilentError(err)) return;
+                  if (isSilentError(err)) {
+                    finalize();
+                    return;
+                  }
                   throw err;
                 }
               }
@@ -275,6 +302,11 @@ export function handleStream(options: StreamHandlerOptions): Response {
           }
         }
       } catch (error) {
+        if (!isSilentError(error)) {
+          logEntry.errorMessage = (error as any)?.message;
+          logEntry.errorType = (error as any)?.name;
+        }
+        finalize();
         try {
           controller.error(error);
         } catch {

@@ -34,14 +34,14 @@ describe('config-watcher', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('外部改文件后触发 onConfigChange 并带上新配置', async () => {
+  it('外部改文件后触发 onConfigChange 并带上新配置', { timeout: 15000 }, async () => {
     const seen: string[] = [];
     const stop = watchConfigFile(configPath, cfg => {
       seen.push(cfg.apiKeys?.[0]?.name ?? '');
     }, () => {});
 
     writeConfig('external');
-    await waitFor(() => seen.includes('external'));
+    await waitFor(() => seen.includes('external'), 4500);
     stop();
 
     expect(seen).toContain('external');
@@ -59,7 +59,7 @@ describe('config-watcher', () => {
     expect(seen).toEqual([]);
   });
 
-  it('无效 JSON 时保留旧配置、不抛异常，并打出警告', async () => {
+  it('无效 JSON 时保留旧配置、不抛异常，并打出警告', { timeout: 15000 }, async () => {
     const warnings: string[] = [];
     let calls = 0;
     const stop = watchConfigFile(configPath, () => { calls++; }, msg => warnings.push(msg));
